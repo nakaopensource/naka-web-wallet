@@ -37,6 +37,7 @@ import type {
 import {
   bottomToast,
   formatNumberToUint256,
+  formatTransactionError,
   formatUint256toNumber,
   isMobileChrome,
   shortenAddress,
@@ -1077,7 +1078,7 @@ export const useContractsStore = defineStore('contracts', {
         await this.getWithdrawalHistory();
       } catch (error) {
         console.error('Error submitting form: ', (error as Error).message);
-        toast.error(`${(error as Error).message}`);
+        toast.error(formatTransactionError(error, this.activeNetwork.symbol));
         this.updateError({connected: true});
         this.updateLoading({withdrawConnected: false});
       } finally {
@@ -1203,7 +1204,7 @@ export const useContractsStore = defineStore('contracts', {
         await this.getWithdrawalHistory();
       } catch (error) {
         console.error('Error submitting form: ', (error as Error).message);
-        toast.error(`${(error as Error).message}`);
+        toast.error(formatTransactionError(error, this.activeNetwork.symbol));
         this.updateError({external: true});
         this.updateLoading({withdrawExternal: false});
       } finally {
@@ -1268,6 +1269,7 @@ export const useContractsStore = defineStore('contracts', {
           }
         )) as IVaultEvent<IWithdrawRequestData>[];
       } catch (error) {
+        this.withdrawalRequests = [];
         console.error(
           'Error fetching withdraw requests; ',
           (error as Error).message
@@ -1366,7 +1368,7 @@ export const useContractsStore = defineStore('contracts', {
           reservation.token.toLowerCase() &&
         BigInt(item.returnValues.unlockTime) === reservation.unlockTime;
 
-      /** First look in the events of the selected history period */
+      /** First look in the events of the selected history period (fetched in getWithdrawalHistory) */
       await this.getWithdrawRequests();
       const recentRequest = this.withdrawalRequests
         .filter(matchesReservation)
@@ -1523,7 +1525,7 @@ export const useContractsStore = defineStore('contracts', {
         const token = String(decodedEvent.token);
         const amount = BigInt(decodedEvent.amount as bigint);
 
-        /** Search backwards for the withdrawRequest with the same token + amount (requires scanning past logs for WithdrawRequest events) */
+        /** Search backwards for the withdrawRequest with the same token + amount */
         if (!this.withdrawalRequests.length) {
           await this.getWithdrawRequests();
         }
@@ -1601,10 +1603,13 @@ export const useContractsStore = defineStore('contracts', {
               cancellation.blockNumber,
               true
             );
+
             const timestamp = block.timestamp;
+
+            /** If the recipient can't be found the cancellation is still shown, with an unknown recipient */
             const cancelledTx = await this.findRecipientForCancellation(
               cancellation.transactionHash
-            );
+            ).catch(() => undefined);
 
             return {
               address: cancelledTx ? cancelledTx.recipient : '',
@@ -1619,7 +1624,7 @@ export const useContractsStore = defineStore('contracts', {
         /** Resolve mapping promises */
         this.cancelledWithdrawals = (
           await Promise.all(constructedCancellations)
-        ).filter((item) => item?.address) as IWithdrawal[];
+        ).filter((item) => !!item) as IWithdrawal[];
       } catch (error) {
         console.error(
           'Error fetching cancelled withdrawals: ',
@@ -1699,6 +1704,9 @@ export const useContractsStore = defineStore('contracts', {
       this.updateLoading({history: true});
 
       try {
+        /** Fetch withdraw requests of the selected period first. Cancelled withdrawals and the active request are matched against them */
+        await this.getWithdrawRequests();
+
         /** Fetch cancelled withdrawals */
         await this.getCancelledWithdrawals();
 
@@ -1924,7 +1932,12 @@ export const useContractsStore = defineStore('contracts', {
         await this.getWithdrawalHistory();
       } catch (error) {
         console.error('Error withdrawing funds: ', (error as Error).message);
-        toast.error(`Error withdrawing funds: ${(error as Error).message}`);
+        toast.error(
+          `Error withdrawing funds: ${formatTransactionError(
+            error,
+            this.activeNetwork.symbol
+          )}`
+        );
         this.updateLoading({withdraw: false});
       } finally {
         this.updateLoading({withdraw: false});
@@ -1976,7 +1989,8 @@ export const useContractsStore = defineStore('contracts', {
 
         toast.success('Withdrawal request canceled');
       } catch (error) {
-        toast.error(`${(error as Error).message}`);
+        toast.error(formatTransactionError(error, this.activeNetwork.symbol));
+
         this.updateLoading({cancelWithdraw: false});
       } finally {
         this.updateLoading({cancelWithdraw: false});

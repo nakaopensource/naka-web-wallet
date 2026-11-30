@@ -105,3 +105,16 @@ export const shortenAddress = (address: string, start = 6, end = 4) => {
 
   return `${address.substring(0, start)}••••${address.slice(-end)}`;
 };
+
+/**
+ * Turns a failed transaction error into a message the user can act on
+ * */
+export const formatTransactionError = (error: unknown, symbol = '') => {
+  const message = (error as Error)?.message || 'Transaction failed';
+
+  if (/insufficient funds/i.test(message)) {
+    return `Not enough ${symbol} in your wallet to pay the network fee. Add ${symbol} and try again. If "Added protection" is turned on in MetaMask, turning it off lowers the fee.`;
+  }
+
+  return message.replace('Returned error: MetaMask Tx Signature: ', '');
+};
