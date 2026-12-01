@@ -30,6 +30,7 @@ import type {
   ICancelledWithdrawReservationData,
   IOpenReservation,
   IReservation,
+  IVaultBalance,
   IVaultEvent,
   IWhitelistedToken,
   IWithdrawRequestData
@@ -852,6 +853,29 @@ export const useContractsStore = defineStore('contracts', {
           ...this.contractBalance,
           usdt: converted
         };
+
+        /** Multi-token vaults: show each token's available balance, not its raw ERC20 balance */
+        const available = await this.getAvailableBalancesByToken();
+        const availableOf = (name: string) => {
+          const address = this.activeChain!.currencies.find(
+            (currency) => currency.name === name
+          )?.value.toLowerCase();
+          return address ? available[address] : undefined;
+        };
+
+        const usdt = availableOf(this.activeChain.currencies[0].name);
+        const usdc = availableOf('USDC');
+        const xaut = availableOf('XAUT0');
+
+        if (usdt !== undefined) {
+          this.contractBalance = {...this.contractBalance, usdt};
+        }
+        if (usdc !== undefined) {
+          this.usdc.balance = usdc;
+        }
+        if (xaut !== undefined) {
+          this.xaut.balance = xaut;
+        }
       } catch (error) {
         console.error(
           'Error fetching vault balance: ',
@@ -970,6 +994,94 @@ export const useContractsStore = defineStore('contracts', {
       } catch (error) {
         console.error('Error estimating gas: ', (error as Error).message);
       }
+    },
+
+    async getOpenReservation(): Promise<IOpenReservation | null> {
+      if (
+        !this.vaultContract ||
+        !this.activeChain ||
+        !this.factoryContracts.length
+      ) {
+        return null;
+      }
+
+      const factory = this.factoryContracts[this.contractIndex];
+
+      /** Single-token vaults (Polygon): the vault keeps one reservation, for the protocol token */
+      if (!factory.methods['getAllAvailableWhitelistedTokens']) {
+        const reservation: IReservation =
+          await this.vaultContract.methods[
+            this.activeChain.reservationCall
+          ]().call();
+
+        if (BigInt(reservation.amount) <= 0n) {
+          return null;
+        }
+
+        return {
+          token: this.activeChain.currencies[0].value,
+          amount: BigInt(reservation.amount),
+          unlockTime: BigInt(reservation.unlockTime)
+        };
+      }
+
+      /** Multi-token vaults (Avalanche): check the reservation of every whitelisted token */
+      const whitelistedTokens: string[] =
+        await factory.methods['getAllAvailableWhitelistedTokens']().call();
+
+      for (let index = 0; index < whitelistedTokens.length; index++) {
+        const whitelistedToken: IWhitelistedToken =
+          await factory.methods['getAvailableWhitelistedTokenByIndex'](
+            index
+          ).call();
+
+        const reservation: IReservation = await this.vaultContract.methods[
+          'getWithdrawPaymentTokenReservationByTokenId'
+        ](Number(whitelistedToken.tokenId)).call();
+
+        if (BigInt(reservation.amount) > 0n) {
+          return {
+            token: whitelistedToken.tokenAddress,
+            amount: BigInt(reservation.amount),
+            unlockTime: BigInt(reservation.unlockTime)
+          };
+        }
+      }
+
+      return null;
+    },
+
+    async getAvailableBalancesByToken(): Promise<Record<string, number>> {
+      const result: Record<string, number> = {};
+      const factory = this.factoryContracts[this.contractIndex];
+
+      /** Only multi-token vaults (Avalanche) track balances per token */
+      if (
+        !this.vaultContract ||
+        !factory?.methods['getAllAvailableWhitelistedTokens']
+      ) {
+        return result;
+      }
+
+      const whitelistedTokens: string[] =
+        await factory.methods['getAllAvailableWhitelistedTokens']().call();
+
+      for (let index = 0; index < whitelistedTokens.length; index++) {
+        const token: IWhitelistedToken =
+          await factory.methods['getAvailableWhitelistedTokenByIndex'](
+            index
+          ).call();
+
+        const data: IVaultBalance = await this.vaultContract.methods[
+          'getPaymentTokenBalancesByTokenId'
+        ](Number(token.tokenId)).call();
+
+        result[token.tokenAddress.toLowerCase()] = formatUint256toNumber(
+          BigInt(data.availableBalance)
+        );
+      }
+
+      return result;
     },
 
     async submitConnectedForm() {
@@ -1275,61 +1387,6 @@ export const useContractsStore = defineStore('contracts', {
           (error as Error).message
         );
       }
-    },
-
-    async getOpenReservation(): Promise<IOpenReservation | null> {
-      if (
-        !this.vaultContract ||
-        !this.activeChain ||
-        !this.factoryContracts.length
-      ) {
-        return null;
-      }
-
-      const factory = this.factoryContracts[this.contractIndex];
-
-      /** Single-token vaults (Polygon): the vault keeps one reservation, for the protocol token */
-      if (!factory.methods['getAllAvailableWhitelistedTokens']) {
-        const reservation: IReservation =
-          await this.vaultContract.methods[
-            this.activeChain.reservationCall
-          ]().call();
-
-        if (BigInt(reservation.amount) <= 0n) {
-          return null;
-        }
-
-        return {
-          token: this.activeChain.currencies[0].value,
-          amount: BigInt(reservation.amount),
-          unlockTime: BigInt(reservation.unlockTime)
-        };
-      }
-
-      /** Multi-token vaults (Avalanche): check the reservation of every whitelisted token */
-      const whitelistedTokens: string[] =
-        await factory.methods['getAllAvailableWhitelistedTokens']().call();
-
-      for (let index = 0; index < whitelistedTokens.length; index++) {
-        const whitelistedToken: IWhitelistedToken =
-          await factory.methods['getAvailableWhitelistedTokenByIndex'](
-            index
-          ).call();
-
-        const reservation: IReservation = await this.vaultContract.methods[
-          'getWithdrawPaymentTokenReservationByTokenId'
-        ](Number(whitelistedToken.tokenId)).call();
-
-        if (BigInt(reservation.amount) > 0n) {
-          return {
-            token: whitelistedToken.tokenAddress,
-            amount: BigInt(reservation.amount),
-            unlockTime: BigInt(reservation.unlockTime)
-          };
-        }
-      }
-
-      return null;
     },
 
     async findBlockByTimestamp(timestamp: number) {
