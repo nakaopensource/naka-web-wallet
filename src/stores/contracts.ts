@@ -890,34 +890,39 @@ export const useContractsStore = defineStore('contracts', {
       amount: bigint
     ): string | null {
       if (!this.web3) return null;
-
-      const selector = this.web3.eth.abi
-        .encodeFunctionSignature('withdrawRequest(address,address,uint256)')
-        .slice(2)
-        .toLowerCase();
+      const selectors = [
+        'withdrawRequest(address,address,uint256)',
+        'withdrawRequestWithSignature(address,address,uint256,bytes)'
+      ].map((signature) =>
+        this.web3!.eth.abi.encodeFunctionSignature(signature)
+          .slice(2)
+          .toLowerCase()
+      );
       const data = input.toLowerCase().replace(/^0x/, '');
 
-      for (
-        let i = data.indexOf(selector);
-        i !== -1;
-        i = data.indexOf(selector, i + 1)
-      ) {
-        if (i % 2 !== 0) continue; // must start on a byte boundary
-        const args = data.slice(i + 8, i + 8 + 192); // 3 × 32 bytes
-        if (args.length !== 192) continue;
-        try {
-          const d = this.web3.eth.abi.decodeParameters(
-            ['address', 'address', 'uint256'],
-            '0x' + args
-          );
-          if (
-            String(d[0]).toLowerCase() === token.toLowerCase() &&
-            BigInt(d[2] as bigint) === BigInt(amount)
-          ) {
-            return String(d[1]);
+      for (const selector of selectors) {
+        for (
+          let i = data.indexOf(selector);
+          i !== -1;
+          i = data.indexOf(selector, i + 1)
+        ) {
+          if (i % 2 !== 0) continue; // must start on a byte boundary
+          const args = data.slice(i + 8, i + 8 + 192); // token, recipient, amount: 3 × 32 bytes
+          if (args.length !== 192) continue;
+          try {
+            const d = this.web3.eth.abi.decodeParameters(
+              ['address', 'address', 'uint256'],
+              '0x' + args
+            );
+            if (
+              String(d[0]).toLowerCase() === token.toLowerCase() &&
+              BigInt(d[2] as bigint) === BigInt(amount)
+            ) {
+              return String(d[1]);
+            }
+          } catch {
+            /* not a real match, keep scanning */
           }
-        } catch {
-          /* not a real match, keep scanning */
         }
       }
       return null;
