@@ -1426,7 +1426,6 @@ export const useContractsStore = defineStore('contracts', {
         BigInt(item.returnValues.unlockTime) === reservation.unlockTime;
 
       /** First look in the events of the selected history period (fetched in getWithdrawalHistory) */
-      await this.getWithdrawRequests();
       const recentRequest = this.withdrawalRequests
         .filter(matchesReservation)
         .at(-1);
@@ -1542,88 +1541,68 @@ export const useContractsStore = defineStore('contracts', {
       }
     },
 
-    async findRecipientForCancellation(cancelTxHash: string) {
-      if (!this.web3 || !this.vaultContract) {
+    async findRecipientForCancellation(
+      cancellation: IVaultEvent<ICancelledWithdrawReservationData>
+    ) {
+      if (!this.web3 || !this.activeChain) {
         return;
       }
 
-      try {
-        /** Get the cancel transaction receipt */
-        const transactionReceipt =
-          await this.web3.eth.getTransactionReceipt(cancelTxHash);
+      const token = cancellation.returnValues.token.toLowerCase();
+      const amount = BigInt(cancellation.returnValues.amount);
+      const cancelBlock = Number(cancellation.blockNumber);
 
-        /** Stop propagation if there is no transaction with provided hash */
-        if (!transactionReceipt) {
-          return;
-        }
+      /** Only one reservation can be open at a time, so the cancelled request is the latest request for this token before the cancellation */
+      const matches = (item: IVaultEvent<IWithdrawRequestData>) =>
+        Number(item.blockNumber) <= cancelBlock &&
+        BigInt(item.returnValues.amount) === amount &&
+        item.returnValues.token.toLowerCase() === token;
 
-        /** Get token address from the CanceledWithdrawReservation event */
-        const event = transactionReceipt.logs.find(
-          (log) =>
-            log.address?.toLowerCase() === this.vaultAddress.toLowerCase()
+      /** First look in the requests of the selected history period */
+      let request = this.withdrawalRequests.filter(matches).at(-1);
+
+      /** Older request: search backwards from the cancellation, one day of blocks at a time, up to 30 days */
+      if (!request) {
+        const web3Instance = new Web3(this.rpc.url);
+        const vaultContract = new web3Instance.eth.Contract(
+          this.activeChain.vaultAbi,
+          this.vaultAddress
         );
+        const step = Math.ceil(this.blocksOffset);
 
-        /** Stop propagation if no cancelled requests are found */
-        if (!event || !event.data || !event.topics) {
-          return;
+        for (let day = 0; day < 30 && !request; day++) {
+          const toBlock = cancelBlock - day * step;
+          const fromBlock = Math.max(toBlock - step + 1, 0);
+
+          const requests = (await (vaultContract as any).getPastEvents(
+            'WithdrawRequest',
+            {fromBlock, toBlock}
+          )) as IVaultEvent<IWithdrawRequestData>[];
+
+          request = requests.filter(matches).at(-1);
+
+          if (fromBlock === 0) {
+            break;
+          }
         }
-
-        /** Decode the log by providing data from the cancelled receipt */
-        const decodedEvent = this.web3.eth.abi.decodeLog(
-          [
-            {indexed: true, name: 'token', type: 'address'},
-            {indexed: false, name: 'amount', type: 'uint256'}
-          ],
-          event.data,
-          event.topics
-        );
-
-        /** Set currency token and amount requested */
-        const token = String(decodedEvent.token);
-        const amount = BigInt(decodedEvent.amount as bigint);
-
-        /** Search backwards for the withdrawRequest with the same token + amount */
-        if (!this.withdrawalRequests.length) {
-          await this.getWithdrawRequests();
-        }
-
-        const cancelledRequest = this.withdrawalRequests
-          .filter(
-            (item) =>
-              BigInt(item.blockNumber) <=
-                BigInt(transactionReceipt.blockNumber) &&
-              amount === BigInt(item.returnValues.amount) &&
-              token.toLowerCase() === item.returnValues.token.toLowerCase()
-          )
-          .at(-1);
-
-        /** Throw an error if no compatible request is found */
-        if (!cancelledRequest) {
-          return;
-        }
-
-        /** Find the transaction of the log */
-        const cancelledTransaction = await this.web3.eth.getTransaction(
-          cancelledRequest.transactionHash
-        );
-
-        const recipient = this.extractWithdrawRequestRecipient(
-          cancelledTransaction.input,
-          token,
-          amount
-        );
-
-        if (!recipient) {
-          return;
-        }
-
-        return {
-          recipient,
-          withdrawTxHash: cancelledRequest.transactionHash
-        };
-      } catch (error) {
-        throw new Error('Matching withdrawRequest not found');
       }
+
+      if (!request) {
+        return;
+      }
+
+      const transaction = await this.web3.eth.getTransaction(
+        request.transactionHash
+      );
+      const recipient = this.extractWithdrawRequestRecipient(
+        transaction.input,
+        token,
+        amount
+      );
+
+      return recipient
+        ? {recipient, withdrawTxHash: request.transactionHash}
+        : undefined;
     },
 
     async getCancelledWithdrawals() {
@@ -1665,7 +1644,7 @@ export const useContractsStore = defineStore('contracts', {
 
             /** If the recipient can't be found the cancellation is still shown, with an unknown recipient */
             const cancelledTx = await this.findRecipientForCancellation(
-              cancellation.transactionHash
+              cancellation
             ).catch(() => undefined);
 
             return {
