@@ -161,7 +161,7 @@ const closeOvertimeModal = () => {
       <div class="statement__label">Amount:</div>
       <div class="statement__value" v-if="contractsStore.activeChain">
         {{ formatWithAtLeastTwoDecimals(contractsStore.activeRequest.amount) }}
-        {{ contractsStore.activeChain.currencies[0].name }}
+        {{ contractsStore.currencyName(contractsStore.activeRequest.token) }}
       </div>
     </div>
     <div

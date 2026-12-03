@@ -180,6 +180,7 @@ export interface IContractsStore {
   usdc: ICurrency;
   xaut: ICurrency;
   currencyToken: string;
+  requestedToken: string;
   tokens: IToken[];
   activeChain: IChain | null;
   contractIndex: number;

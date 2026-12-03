@@ -34,7 +34,7 @@ const closeModal = () => {
       <div class="statement__label">Amount:</div>
       <div class="statement__value">
         {{ formatWithAtLeastTwoDecimals(props.amountData.value as number) }}
-        {{ contractStore.selectedCurrency }}
+        {{ contractStore.currencyName(contractStore.requestedToken) }}
       </div>
     </div>
     <div class="process__button">

@@ -46,6 +46,29 @@ import {
 } from '@/utils/helpers.ts';
 import {markRaw} from 'vue';
 
+/** Run an async function over items with at most `limit` calls in flight, so public RPCs don't rate-limit us */
+async function mapWithLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  };
+
+  await Promise.all(
+    Array.from({length: Math.min(limit, items.length)}, worker)
+  );
+
+  return results;
+}
+
 export const useContractsStore = defineStore('contracts', {
   state: (): IContractsStore => ({
     web3: null,
@@ -161,6 +184,7 @@ export const useContractsStore = defineStore('contracts', {
       balance: 0
     },
     currencyToken: '',
+    requestedToken: '',
     tokens: [],
     activeChain: null,
     contractIndex: 0,
@@ -230,6 +254,14 @@ export const useContractsStore = defineStore('contracts', {
         )?.name || state.activeChain.currencies[0].name
       );
     },
+    currencyName:
+      (state) =>
+      (token?: string): string =>
+        state.activeChain?.currencies.find(
+          (item) => item.value.toLowerCase() === token?.toLowerCase()
+        )?.name ??
+        state.activeChain?.currencies[0].name ??
+        '',
     selectedBalance: (state) => {
       if (!state.activeChain) {
         return 0;
@@ -568,7 +600,7 @@ export const useContractsStore = defineStore('contracts', {
         eth: 0,
         usdt: 0
       };
-      this.vaultBalance = null;
+      this.resetVaultBalance();
     },
 
     disconnectMetamask() {
@@ -762,126 +794,168 @@ export const useContractsStore = defineStore('contracts', {
       }
     },
 
+    /** Run a lookup on MetaMask's RPC first, then on the selected RPC and the chain's other RPCs. Throws the first error only if every RPC fails */
+    async withRpcFallback<T>(
+      lookup: (web3: Web3) => Promise<T | null | undefined>,
+      what: string
+    ): Promise<T> {
+      const urls = [
+        this.rpc.url,
+        ...(this.activeChain?.rpcs.map((rpc) => rpc.url) ?? [])
+      ].filter((url, index, all) => !!url && all.indexOf(url) === index);
+
+      const clients: Web3[] = [
+        ...(this.web3 ? [this.web3 as unknown as Web3] : []),
+        ...urls.map((url) => new Web3(url))
+      ];
+
+      let originalError: unknown;
+      for (const client of clients) {
+        try {
+          const result = await lookup(client);
+          if (result !== null && result !== undefined) {
+            return result;
+          }
+          originalError ??= new Error(`${what} not found`);
+        } catch (error) {
+          originalError ??= error;
+        }
+      }
+
+      throw originalError ?? new Error(`${what} not found`);
+    },
+
+    async getTransactionInput(hash: string): Promise<string> {
+      return this.withRpcFallback(async (web3) => {
+        const transaction = await web3.eth.getTransaction(hash);
+        return transaction?.input ? String(transaction.input) : undefined;
+      }, `Transaction ${hash}`);
+    },
+
+    /** Only the block header is needed for the timestamp, not its transactions */
+    async getBlockTimestamp(blockNumber: bigint | number): Promise<number> {
+      return this.withRpcFallback(async (web3) => {
+        const block = await web3.eth.getBlock(blockNumber);
+        return block ? Number(block.timestamp) : undefined;
+      }, `Block ${blockNumber}`);
+    },
+
+    /** Clear the vault's balances, so a failed read or another vault never leaves old numbers on screen */
+    resetVaultBalance() {
+      this.vaultBalance = null;
+      this.contractBalance = {...this.contractBalance, usdt: 0};
+      this.usdc.balance = 0;
+      this.xaut.balance = 0;
+    },
+
     async getVaultBalance() {
-      if (!this.vaultContract) {
+      if (!this.vaultContract || !this.activeChain) {
         return;
       }
 
-      if (!this.activeChain) {
+      const chain = this.activeChain;
+      const vaultContract = this.vaultContract;
+      const vaultAddress = this.vaultAddress;
+
+      this.resetVaultBalance();
+
+      /** Each read fails on its own: a failed USDC read doesn't hide the other balances */
+      const read = async <T>(label: string, call: () => Promise<T>) => {
+        try {
+          return await call();
+        } catch (error) {
+          console.error(
+            `Error fetching ${label} balance: `,
+            (error as Error).message
+          );
+          return undefined;
+        }
+      };
+
+      const [vaultBalance, usdcRaw, xautRaw, available] = await Promise.all([
+        read(
+          'vault',
+          async () =>
+            (await vaultContract.methods[
+              chain.balanceCall
+            ]().call()) as IVaultBalance
+        ),
+        read(
+          'USDC',
+          async () =>
+            (await this.usdc.contract?.methods
+              .balanceOf(vaultAddress)
+              .call()) as bigint | undefined
+        ),
+        read(
+          'XAUT0',
+          async () =>
+            (await this.xaut.contract?.methods
+              .balanceOf(vaultAddress)
+              .call()) as bigint | undefined
+        ),
+        read('per-token', () => this.getAvailableBalancesByToken())
+      ]);
+
+      /** Another vault was selected while reading: its own call sets the numbers */
+      if (this.vaultAddress !== vaultAddress) {
         return;
       }
 
-      try {
-        /** Set the balance (in USDT) by calling the "getProtocolTokenBalances" from the Vault SC */
-        const balanceMethod = this.activeChain.balanceCall;
-        this.vaultBalance =
-          await this.vaultContract.methods[balanceMethod]().call();
+      const addressOf = (name: string) =>
+        chain.currencies
+          .find((currency) => currency.name === name)
+          ?.value.toLowerCase() ?? '';
+      const availableByToken = available ?? {};
 
-        this.tokens = [this.activeChain.currencies[0]];
+      /** Raw ERC20 balances decide which tokens are offered on the switch. XAUT0 is always offered on Avalanche */
+      const usdcTotal =
+        usdcRaw !== undefined ? formatUint256toNumber(BigInt(usdcRaw)) : 0;
+      const xautTotal =
+        xautRaw !== undefined ? formatUint256toNumber(BigInt(xautRaw)) : 0;
 
-        /** Set USDC balance */
-        const usdcBalance = (await this.usdc.contract?.methods
-          .balanceOf(this.vaultAddress)
-          .call()) as bigint;
-        this.usdc.balance = formatUint256toNumber(usdcBalance);
+      this.tokens = [
+        chain.currencies[0],
+        ...chain.currencies.filter(
+          (currency) =>
+            (currency.name === 'USDC' && usdcTotal > 0) ||
+            (currency.name === 'XAUT0' && (xautTotal > 0 || chain.id === 43114))
+        )
+      ];
 
-        if (this.usdc.balance) {
-          this.tokens = [
-            ...this.tokens,
-            {
-              name: 'USDC',
-              value:
-                this.activeChain.currencies.find((item) => item.name === 'USDC')
-                  ?.value || '',
-              id:
-                this.activeChain.currencies.find(
-                  (currency) => currency.name === 'USDC'
-                )?.id ?? 0
-            }
-          ];
-        }
-
-        /** Set XAUT balance */
-        const xautBalance = (await this.xaut.contract?.methods
-          .balanceOf(this.vaultAddress)
-          .call()) as bigint;
-        this.xaut.balance = formatUint256toNumber(xautBalance);
-
-        /** XAUT0 is always offered on Avalanche */
-        if (this.xaut.balance || this.activeChain.id === 43114) {
-          this.tokens = [
-            ...this.tokens,
-            {
-              name: 'XAUT0',
-              value:
-                this.activeChain.currencies.find(
-                  (item) => item.name === 'XAUT0'
-                )?.value || '',
-              id:
-                this.activeChain.currencies.find(
-                  (currency) => currency.name === 'XAUT0'
-                )?.id ?? 0
-            }
-          ];
-        }
-
-        /** Check if the currency token currently active still has balance in the vault. If not reset the selection to the first item in the currency array */
-        const currencyTokenActive = this.tokens.some(
+      /** If the selected token is no longer offered, select the first one */
+      if (
+        !this.tokens.some(
           (item) =>
             item.value.toLowerCase() === this.currencyToken.toLowerCase()
-        );
-        if (!currencyTokenActive) {
-          this.currencyToken = this.tokens[0].value;
-        }
-
-        if (!this.vaultBalance) {
-          return;
-        }
-
-        const balanceKey: 'avaliableBalance' | 'availableBalance' =
-          this.activeChain.id === 137 ? 'avaliableBalance' : 'availableBalance';
-        const converted = formatUint256toNumber(
-          (
-            this.vaultBalance as unknown as Record<
-              typeof balanceKey,
-              bigint | undefined
-            >
-          )[balanceKey] ?? 0n
-        );
-
-        this.contractBalance = {
-          ...this.contractBalance,
-          usdt: converted
-        };
-
-        /** Multi-token vaults: show each token's available balance, not its raw ERC20 balance */
-        const available = await this.getAvailableBalancesByToken();
-        const availableOf = (name: string) => {
-          const address = this.activeChain!.currencies.find(
-            (currency) => currency.name === name
-          )?.value.toLowerCase();
-          return address ? available[address] : undefined;
-        };
-
-        const usdt = availableOf(this.activeChain.currencies[0].name);
-        const usdc = availableOf('USDC');
-        const xaut = availableOf('XAUT0');
-
-        if (usdt !== undefined) {
-          this.contractBalance = {...this.contractBalance, usdt};
-        }
-        if (usdc !== undefined) {
-          this.usdc.balance = usdc;
-        }
-        if (xaut !== undefined) {
-          this.xaut.balance = xaut;
-        }
-      } catch (error) {
-        console.error(
-          'Error fetching vault balance: ',
-          (error as Error).message
-        );
+        )
+      ) {
+        this.currencyToken = this.tokens[0].value;
       }
+
+      /** Available balances: per token on multi-token vaults (Avalanche), otherwise the vault's protocol token balance and the raw ERC20 balances */
+      this.vaultBalance = vaultBalance ?? null;
+
+      const balanceKey =
+        chain.id === 137 ? 'avaliableBalance' : 'availableBalance';
+      const protocolAvailable = vaultBalance
+        ? formatUint256toNumber(
+            BigInt(
+              (vaultBalance as unknown as Record<string, bigint | undefined>)[
+                balanceKey
+              ] ?? 0n
+            )
+          )
+        : 0;
+
+      this.contractBalance = {
+        ...this.contractBalance,
+        usdt:
+          availableByToken[addressOf(chain.currencies[0].name)] ??
+          protocolAvailable
+      };
+      this.usdc.balance = availableByToken[addressOf('USDC')] ?? usdcTotal;
+      this.xaut.balance = availableByToken[addressOf('XAUT0')] ?? xautTotal;
     },
 
     extractWithdrawRequestRecipient(
@@ -1151,6 +1225,9 @@ export const useContractsStore = defineStore('contracts', {
             formatNumberToUint256(this.form.connected.amount.value)
           ]);
 
+          /** Keep the token of this request, the switch can change while the processing modal is open */
+          this.requestedToken = this.currencyToken;
+
           /** Make a withdrawal request to Vault SC */
           await this.vaultContract.methods[method](
             this.currencyToken,
@@ -1272,6 +1349,9 @@ export const useContractsStore = defineStore('contracts', {
             this.web3.utils.toChecksumAddress(this.form.external.address.value),
             formatNumberToUint256(this.form.external.amount.value)
           ]);
+
+          /** Keep the token of this request, the switch can change while the processing modal is open */
+          this.requestedToken = this.currencyToken;
 
           /** Make a withdrawal request to Vault SC */
           await this.vaultContract.methods[method](
@@ -1499,12 +1579,12 @@ export const useContractsStore = defineStore('contracts', {
           );
 
           if (request) {
-            const transaction = await this.web3.eth.getTransaction(
+            const input = await this.getTransactionInput(
               request.transactionHash
             );
 
             recipient = this.extractWithdrawRequestRecipient(
-              transaction.input,
+              input,
               request.returnValues.token,
               request.returnValues.amount
             );
@@ -1546,68 +1626,42 @@ export const useContractsStore = defineStore('contracts', {
       }
     },
 
-    async findRecipientForCancellation(
-      cancellation: IVaultEvent<ICancelledWithdrawReservationData>
+    /** Only one reservation can be open at a time, so a cancelled request is the latest request for the same token and amount at or before the cancellation. Expects requests sorted by block */
+    findCancelledRequest(
+      cancellation: IVaultEvent<ICancelledWithdrawReservationData>,
+      requests: IVaultEvent<IWithdrawRequestData>[]
     ) {
-      if (!this.web3 || !this.activeChain) {
-        return;
-      }
-
       const token = cancellation.returnValues.token.toLowerCase();
       const amount = BigInt(cancellation.returnValues.amount);
-      const cancelBlock = Number(cancellation.blockNumber);
+      const cancelBlock = BigInt(cancellation.blockNumber);
 
-      /** Only one reservation can be open at a time, so the cancelled request is the latest request for this token before the cancellation */
-      const matches = (item: IVaultEvent<IWithdrawRequestData>) =>
-        Number(item.blockNumber) <= cancelBlock &&
-        BigInt(item.returnValues.amount) === amount &&
-        item.returnValues.token.toLowerCase() === token;
+      return requests
+        .filter(
+          (item) =>
+            BigInt(item.blockNumber) <= cancelBlock &&
+            BigInt(item.returnValues.amount) === amount &&
+            item.returnValues.token.toLowerCase() === token
+        )
+        .at(-1);
+    },
 
-      /** First look in the requests of the selected history period */
-      let request = this.withdrawalRequests.filter(matches).at(-1);
-
-      /** Older request: search backwards from the cancellation, one day of blocks at a time, up to 30 days */
-      if (!request) {
-        const web3Instance = new Web3(this.rpc.url);
-        const vaultContract = new web3Instance.eth.Contract(
-          this.activeChain.vaultAbi,
-          this.vaultAddress
-        );
-        const step = Math.ceil(this.blocksOffset);
-
-        for (let day = 0; day < 30 && !request; day++) {
-          const toBlock = cancelBlock - day * step;
-          const fromBlock = Math.max(toBlock - step + 1, 0);
-
-          const requests = (await (vaultContract as any).getPastEvents(
-            'WithdrawRequest',
-            {fromBlock, toBlock}
-          )) as IVaultEvent<IWithdrawRequestData>[];
-
-          request = requests.filter(matches).at(-1);
-
-          if (fromBlock === 0) {
-            break;
-          }
-        }
-      }
+    async findRecipientForCancellation(
+      cancellation: IVaultEvent<ICancelledWithdrawReservationData>,
+      requests: IVaultEvent<IWithdrawRequestData>[]
+    ): Promise<string | null> {
+      const request = this.findCancelledRequest(cancellation, requests);
 
       if (!request) {
-        return;
+        return null;
       }
 
-      const transaction = await this.web3.eth.getTransaction(
-        request.transactionHash
-      );
-      const recipient = this.extractWithdrawRequestRecipient(
-        transaction.input,
-        token,
-        amount
-      );
+      const input = await this.getTransactionInput(request.transactionHash);
 
-      return recipient
-        ? {recipient, withdrawTxHash: request.transactionHash}
-        : undefined;
+      return this.extractWithdrawRequestRecipient(
+        input,
+        cancellation.returnValues.token,
+        BigInt(cancellation.returnValues.amount)
+      );
     },
 
     async getCancelledWithdrawals() {
@@ -1622,56 +1676,119 @@ export const useContractsStore = defineStore('contracts', {
         this.vaultAddress
       );
 
+      /** Fetch all cancelled withdrawal events of the selected period */
+      let cancellations: IVaultEvent<ICancelledWithdrawReservationData>[];
       try {
-        /** Fetch all cancelled withdrawals events that manifest after successful "withdraw" method requests from the Vault contract */
-        const cancelledWithdrawals = (await (
-          vaultContract as any
-        ).getPastEvents('CanceledWithdrawReservation', {
-          fromBlock: Math.ceil(
-            this.lastBlock - this.blocksOffset * this.daysOffset
-          ),
-          toBlock: 'latest'
-        })) as IVaultEvent<ICancelledWithdrawReservationData>[];
-
-        /** Map the cancellations by adding a timestamp to the object from cancellation block */
-        const constructedCancellations = cancelledWithdrawals.map(
-          async (cancellation) => {
-            if (!this.web3) {
-              return;
-            }
-
-            const block = await this.web3.eth.getBlock(
-              cancellation.blockNumber,
-              true
-            );
-
-            const timestamp = block.timestamp;
-
-            /** If the recipient can't be found the cancellation is still shown, with an unknown recipient */
-            const cancelledTx = await this.findRecipientForCancellation(
-              cancellation
-            ).catch(() => undefined);
-
-            return {
-              address: cancelledTx ? cancelledTx.recipient : '',
-              amount: formatUint256toNumber(cancellation.returnValues.amount),
-              date: new Date(Number(timestamp) * 1000),
-              status: 'cancelled',
-              token: cancellation.returnValues.token
-            };
+        cancellations = (await (vaultContract as any).getPastEvents(
+          'CanceledWithdrawReservation',
+          {
+            fromBlock: Math.max(
+              Math.ceil(this.lastBlock - this.blocksOffset * this.daysOffset),
+              0
+            ),
+            toBlock: 'latest'
           }
-        );
-
-        /** Resolve mapping promises */
-        this.cancelledWithdrawals = (
-          await Promise.all(constructedCancellations)
-        ).filter((item) => !!item) as IWithdrawal[];
+        )) as IVaultEvent<ICancelledWithdrawReservationData>[];
       } catch (error) {
         console.error(
           'Error fetching cancelled withdrawals: ',
           (error as Error).message
         );
+        this.cancelledWithdrawals = [];
+        return;
       }
+
+      const byBlock = (
+        a: IVaultEvent<IWithdrawRequestData>,
+        b: IVaultEvent<IWithdrawRequestData>
+      ) => Number(a.blockNumber) - Number(b.blockNumber);
+
+      /** Requests of the selected period, loaded in getWithdrawalHistory */
+      let requests = [...this.withdrawalRequests].sort(byBlock);
+
+      /** Requests older than the selected period: load them once, from 30 days before the earliest unmatched cancellation */
+      const unmatched = cancellations.filter(
+        (cancellation) => !this.findCancelledRequest(cancellation, requests)
+      );
+
+      if (unmatched.length) {
+        const earliest = Math.min(
+          ...unmatched.map((cancellation) => Number(cancellation.blockNumber))
+        );
+
+        try {
+          const older = (await (vaultContract as any).getPastEvents(
+            'WithdrawRequest',
+            {
+              fromBlock: Math.max(
+                earliest - Math.ceil(this.blocksOffset * 30),
+                0
+              ),
+              toBlock: earliest
+            }
+          )) as IVaultEvent<IWithdrawRequestData>[];
+
+          const known = new Set(requests.map((item) => item.transactionHash));
+          requests = [
+            ...requests,
+            ...older.filter((item) => !known.has(item.transactionHash))
+          ].sort(byBlock);
+        } catch (error) {
+          console.error(
+            'Error fetching older withdraw requests: ',
+            (error as Error).message
+          );
+        }
+      }
+
+      /** Build the rows a few at a time. A failed block lookup only drops that row, a missing recipient shows as unknown */
+      const rows = await mapWithLimit(
+        cancellations,
+        4,
+        async (cancellation): Promise<IWithdrawal | null> => {
+          let timestamp: number;
+          try {
+            timestamp = await this.getBlockTimestamp(cancellation.blockNumber);
+          } catch (error) {
+            console.error(
+              `Error fetching block ${cancellation.blockNumber} of cancelled withdrawal ${cancellation.transactionHash}: `,
+              (error as Error).message
+            );
+            return null;
+          }
+
+          let recipient: string | null = null;
+          try {
+            recipient = await this.findRecipientForCancellation(
+              cancellation,
+              requests
+            );
+            if (!recipient) {
+              console.warn(
+                'No recipient found for cancelled withdrawal: ',
+                cancellation.transactionHash
+              );
+            }
+          } catch (error) {
+            console.error(
+              `Error finding recipient of cancelled withdrawal ${cancellation.transactionHash}: `,
+              (error as Error).message
+            );
+          }
+
+          return {
+            address: recipient ?? '',
+            amount: formatUint256toNumber(cancellation.returnValues.amount),
+            date: new Date(timestamp * 1000),
+            status: 'cancelled',
+            token: cancellation.returnValues.token
+          };
+        }
+      );
+
+      this.cancelledWithdrawals = rows.filter(
+        (row): row is IWithdrawal => row !== null
+      );
     },
 
     async getCompletedWithdrawals() {
@@ -1686,54 +1803,55 @@ export const useContractsStore = defineStore('contracts', {
         this.vaultAddress
       );
 
+      /** Fetch all "Withdrawal" events that manifest after successful "withdraw" method requests from the Vault contract */
+      let withdrawals: any[];
       try {
-        /** Fetch all "Withdrawal" events that manifest after successful "withdraw" method requests from the Vault contract */
-        const withdrawals = await (vaultContract as any).getPastEvents(
-          'Withdrawal',
-          {
-            fromBlock: Math.ceil(
-              this.lastBlock - this.blocksOffset * this.daysOffset
-            ),
-            toBlock: 'latest'
-          }
+        withdrawals = await (vaultContract as any).getPastEvents('Withdrawal', {
+          fromBlock: Math.max(
+            Math.ceil(this.lastBlock - this.blocksOffset * this.daysOffset),
+            0
+          ),
+          toBlock: 'latest'
+        });
+      } catch (error) {
+        console.error(
+          'Error fetching completed withdrawals: ',
+          (error as Error).message
         );
+        this.completedWithdrawals = [];
+        return;
+      }
 
-        /** Map the withdrawals by adding a timestamp to the object from withdrawal block */
-        const constructedWithdrawals = withdrawals.map(
-          async (withdrawal: any) => {
-            if (!this.web3) {
-              return;
-            }
-
-            const block = await this.web3.eth.getBlock(withdrawal.blockNumber);
-            const timestamp = block.timestamp;
+      /** Add the block timestamp to each withdrawal. A failed lookup only drops that row, a few at a time so the RPC isn't flooded */
+      const rows = await mapWithLimit(
+        withdrawals,
+        4,
+        async (withdrawal: any): Promise<IWithdrawal | null> => {
+          try {
+            const timestamp = await this.getBlockTimestamp(
+              withdrawal.blockNumber
+            );
 
             return {
-              address: withdrawal.returnValues.recipient, //Recipients address
+              address: withdrawal.returnValues.recipient,
               amount: formatUint256toNumber(withdrawal.returnValues.amount),
-              date: new Date(Number(timestamp) * 1000),
+              date: new Date(timestamp * 1000),
               status: 'complete',
               token: withdrawal.returnValues.token
             };
+          } catch (error) {
+            console.error(
+              `Error fetching block ${withdrawal.blockNumber} of withdrawal ${withdrawal.transactionHash}: `,
+              (error as Error).message
+            );
+            return null;
           }
-        );
-
-        /** Resolve mapping promises */
-        this.completedWithdrawals = await Promise.all(constructedWithdrawals);
-      } catch (error) {
-        console.error(
-          'Error fetching completed withdrawals',
-          (error as Error).message
-        );
-
-        /*const errorMessage = (error as any).data?.message;
-        if (errorMessage) {
-          toast.error(errorMessage);
-          return;
         }
+      );
 
-        toast.error((error as Error).message);*/
-      }
+      this.completedWithdrawals = rows.filter(
+        (row): row is IWithdrawal => row !== null
+      );
     },
 
     async getWithdrawalHistory() {
@@ -1912,6 +2030,12 @@ export const useContractsStore = defineStore('contracts', {
 
     async updateActiveVault(vaultId: number) {
       this.contractIndex = vaultId;
+
+      /** Clear the previous vault's balance and history so they never show under the new one */
+      this.resetVaultBalance();
+      this.resetWithdrawalsList();
+      this.withdrawalRequests = [];
+
       await this.connectContract();
     },
 
